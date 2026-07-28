@@ -19021,6 +19021,13 @@ static void ggml_compute_forward_add_scaled(
 
 // ggml_compute_forward_mul_mat_add
 
+// Column tile for the I8_S mul_mat_add family. The int32 accumulator is scratch
+// that is consumed right after the gemm, so it only has to hold one tile rather
+// than a thread's whole column range — which is what stopped this scratch from
+// scaling with the output size. 256 columns keeps a tile (256 * ne01 * 4 B) in
+// L2 for the sizes this runs at, while staying wide enough for the gemm kernel.
+#define GGML_I8S_MAD_TILE 256
+
 static void ggml_compute_forward_mul_mat_add(
         const struct ggml_compute_params * params,
         struct ggml_tensor * dst) {
@@ -19065,41 +19072,47 @@ static void ggml_compute_forward_mul_mat_add(
         if (col0 < col1) {
             const int64_t n_cols = col1 - col0;
 
-            // Use pre-allocated int32 accumulator from work buffer
+            // int32 accumulator for ONE channel of ONE column tile. It used to hold
+            // every channel across the thread's whole column range (C * n_cols),
+            // purely because the dot-product loop and the convert loop below were
+            // separate passes. Fusing them leaves a single tile live, which is what
+            // stops this scratch from scaling with the output size.
             int32_t * acc_base = (int32_t *)(thread_max + nth);
-            int32_t * acc_buf = acc_base + col0 * C;
-            memset(acc_buf, 0, n_cols * C * sizeof(int32_t));
+            int32_t * acc_buf = acc_base + (int64_t)ith * GGML_I8S_MAD_TILE;
 
             const int8_t * weight_data = (const int8_t *)src0->data;
             // src1 layout: [KW, N, C] — channel stride is N_cols * ne00
             const int8_t * input_base  = (const int8_t *)src1->data;
 
+            for (int64_t t0 = col0; t0 < col1; t0 += GGML_I8S_MAD_TILE) {
+                const int64_t n_tile = (t0 + GGML_I8S_MAD_TILE < col1
+                                        ? t0 + GGML_I8S_MAD_TILE : col1) - t0;
+
             // Call kernel per channel to handle correct stride
             for (int64_t ch = 0; ch < C; ch++) {
+                memset(acc_buf, 0, n_tile * sizeof(int32_t));
+
                 const int8_t * w_ch   = weight_data + ch * ne00;
-                const int8_t * inp_ch = input_base + ch * N_cols * ne00 + col0 * ne00;
-                int32_t * out_ch      = acc_buf + ch * n_cols;
+                const int8_t * inp_ch = input_base + ch * N_cols * ne00 + t0 * ne00;
 
                 ggml_vec_dot_i8_i8_batch_n8(
-                    out_ch, w_ch, inp_ch,
+                    acc_buf, w_ch, inp_ch,
                     ne00,    // KW
                     ne01,    // 1
                     1,       // single channel per call
                     ne00,    // ne10 = KW
-                    n_cols   // number of columns to process
+                    n_tile   // number of columns to process
                 );
-            }
 
-            // Convert int32 -> float with combined_scale + bias, store in float_buf
-            // acc_buf layout: [C, n_cols] (channel-major)
-            // dst layout: ne[0]=1, ne[1]=N, ne[2]=C => physical [C, N] (channel-major)
-            for (int64_t ch = 0; ch < C; ch++) {
-                for (int64_t c = 0; c < n_cols; c++) {
-                    float val = (float)acc_buf[ch * n_cols + c] * combined_scale + bias_data[ch];
-                    float_buf[ch * N_cols + (col0 + c)] = val;
+                // Convert int32 -> float with combined_scale + bias, store in float_buf
+                // dst layout: ne[0]=1, ne[1]=N, ne[2]=C => physical [C, N] (channel-major)
+                for (int64_t c = 0; c < n_tile; c++) {
+                    float val = (float)acc_buf[c] * combined_scale + bias_data[ch];
+                    float_buf[ch * N_cols + (t0 + c)] = val;
                     float av = val < 0.0f ? -val : val;
                     if (av > local_absmax) local_absmax = av;
                 }
+            }
             }
 
         }
@@ -19164,34 +19177,41 @@ static void ggml_compute_forward_mul_mat_add(
         if (col0 < col1) {
             const int64_t n_cols = col1 - col0;
 
-            // Use pre-allocated int32 accumulator from work buffer
+            // int32 accumulator, one COLUMN TILE at a time. It used to span the
+            // thread's whole column range, which made this scratch scale with the
+            // output size; the values are consumed into float_buf immediately
+            // after the gemm, so a tile is all that ever has to be live.
             int32_t * acc_base = (int32_t *)(thread_max + nth);
-            int32_t * acc_buf = acc_base + col0 * ne01;
-            memset(acc_buf, 0, n_cols * ne01 * sizeof(int32_t));
+            int32_t * acc_buf = acc_base + (int64_t)ith * GGML_I8S_MAD_TILE * ne01;
 
-            const void * vx = (const void *)src0->data;
-            const void * vy = (const void *)((const char *)src1->data + col0 * nb11);
+            const ggml_gemv_t gemv = type_traits[GGML_TYPE_I8_S].gemv;
+            const ggml_gemm_t gemm = type_traits[GGML_TYPE_I8_S].gemm;
 
-            ggml_gemv_t const gemv = type_traits[GGML_TYPE_I8_S].gemv;
-            ggml_gemm_t const gemm = type_traits[GGML_TYPE_I8_S].gemm;
+            for (int64_t t0 = col0; t0 < col1; t0 += GGML_I8S_MAD_TILE) {
+                const int64_t n_tile = (t0 + GGML_I8S_MAD_TILE < col1
+                                        ? t0 + GGML_I8S_MAD_TILE : col1) - t0;
+                memset(acc_buf, 0, n_tile * ne01 * sizeof(int32_t));
 
-            if (n_cols == 1) {
-                ((void (*)(int, int32_t*, size_t, const void*, const void*, int, int))gemv)(
-                    (int)ne00, acc_buf, (size_t)ne01, vx, vy, (int)n_cols, (int)ne01);
-            } else {
-                ((void (*)(int, int32_t*, size_t, const void*, const void*, int, int))gemm)(
-                    (int)ne00, acc_buf, (size_t)ne01, vx, vy, (int)n_cols, (int)ne01);
-            }
+                const void * vx = (const void *)src0->data;
+                const void * vy = (const void *)((const char *)src1->data + t0 * nb11);
 
+                if (n_tile == 1) {
+                    ((void (*)(int, int32_t*, size_t, const void*, const void*, int, int))gemv)(
+                        (int)ne00, acc_buf, (size_t)ne01, vx, vy, (int)n_tile, (int)ne01);
+                } else {
+                    ((void (*)(int, int32_t*, size_t, const void*, const void*, int, int))gemm)(
+                        (int)ne00, acc_buf, (size_t)ne01, vx, vy, (int)n_tile, (int)ne01);
+                }
 
-            // Convert int32 -> float with combined_scale + bias, store in float_buf
-            for (int64_t c = 0; c < n_cols; c++) {
-                int32_t * col_acc = acc_buf + c * ne01;
-                for (int64_t oc = 0; oc < ne01; oc++) {
-                    float val = (float)col_acc[oc] * combined_scale + bias_data[oc];
-                    float_buf[(col0 + c) * ne01 + oc] = val;
-                    float av = val < 0.0f ? -val : val;
-                    if (av > local_absmax) local_absmax = av;
+                // Convert int32 -> float with combined_scale + bias, store in float_buf
+                for (int64_t c = 0; c < n_tile; c++) {
+                    int32_t * col_acc = acc_buf + c * ne01;
+                    for (int64_t oc = 0; oc < ne01; oc++) {
+                        float val = (float)col_acc[oc] * combined_scale + bias_data[oc];
+                        float_buf[(t0 + c) * ne01 + oc] = val;
+                        float av = val < 0.0f ? -val : val;
+                        if (av > local_absmax) local_absmax = av;
+                    }
                 }
             }
 
@@ -19277,30 +19297,37 @@ static void ggml_compute_forward_mul_mat_add_relu(
         if (col0 < col1) {
             const int64_t n_cols = col1 - col0;
 
+            // One channel of one column tile at a time. The accumulator used to
+            // hold every channel across the thread's whole column range (C * n_cols
+            // int32), purely because the dot-product loop and the convert loop were
+            // separate. Fusing them leaves a single tile live.
             int32_t * acc_base = (int32_t *)(thread_max + nth);
-            int32_t * acc_buf = acc_base + col0 * C;
-            memset(acc_buf, 0, n_cols * C * sizeof(int32_t));
+            int32_t * acc_buf = acc_base + (int64_t)ith * GGML_I8S_MAD_TILE;
 
             const int8_t * weight_data = (const int8_t *)src0->data;
             const int8_t * input_base  = (const int8_t *)src1->data;
 
-            for (int64_t ch = 0; ch < C; ch++) {
-                const int8_t * w_ch   = weight_data + ch * ne00;
-                const int8_t * inp_ch = input_base + ch * N_cols * ne00 + col0 * ne00;
-                int32_t * out_ch      = acc_buf + ch * n_cols;
+            for (int64_t t0 = col0; t0 < col1; t0 += GGML_I8S_MAD_TILE) {
+                const int64_t n_tile = (t0 + GGML_I8S_MAD_TILE < col1
+                                        ? t0 + GGML_I8S_MAD_TILE : col1) - t0;
 
-                ggml_vec_dot_i8_i8_batch_n8(
-                    out_ch, w_ch, inp_ch,
-                    ne00, ne01, 1, ne00, n_cols
-                );
-            }
+                for (int64_t ch = 0; ch < C; ch++) {
+                    memset(acc_buf, 0, n_tile * sizeof(int32_t));
 
-            for (int64_t ch = 0; ch < C; ch++) {
-                for (int64_t c = 0; c < n_cols; c++) {
-                    float val = (float)acc_buf[ch * n_cols + c] * combined_scale + bias_data[ch];
-                    float_buf[ch * N_cols + (col0 + c)] = val;
-                    float av = val < 0.0f ? -val : val;
-                    if (av > local_absmax) local_absmax = av;
+                    const int8_t * w_ch   = weight_data + ch * ne00;
+                    const int8_t * inp_ch = input_base + ch * N_cols * ne00 + t0 * ne00;
+
+                    ggml_vec_dot_i8_i8_batch_n8(
+                        acc_buf, w_ch, inp_ch,
+                        ne00, ne01, 1, ne00, n_tile
+                    );
+
+                    for (int64_t c = 0; c < n_tile; c++) {
+                        float val = (float)acc_buf[c] * combined_scale + bias_data[ch];
+                        float_buf[ch * N_cols + (t0 + c)] = val;
+                        float av = val < 0.0f ? -val : val;
+                        if (av > local_absmax) local_absmax = av;
+                    }
                 }
             }
         }
@@ -19351,33 +19378,42 @@ static void ggml_compute_forward_mul_mat_add_relu(
         float local_absmax = 0.0f;
 
         if (col0 < col1) {
-            const int64_t n_cols = col1 - col0;
-
+            // The int32 accumulator used to span the thread's whole column range,
+            // which made this scratch scale with the output: at [128 x 720000] it
+            // was 352 MB of int32 on top of the 352 MB float buffer. The values are
+            // consumed into float_buf immediately after the gemm, so the gemm can
+            // run over a COLUMN TILE and the accumulator only ever needs to hold
+            // that tile. Output is unchanged — same gemm, same order, just batched.
             int32_t * acc_base = (int32_t *)(thread_max + nth);
-            int32_t * acc_buf = acc_base + col0 * ne01;
-            memset(acc_buf, 0, n_cols * ne01 * sizeof(int32_t));
+            int32_t * acc_buf = acc_base + (int64_t)ith * GGML_I8S_MAD_TILE * ne01;
 
-            const void * vx = (const void *)src0->data;
-            const void * vy = (const void *)((const char *)src1->data + col0 * nb11);
+            const ggml_gemv_t gemv = type_traits[GGML_TYPE_I8_S].gemv;
+            const ggml_gemm_t gemm = type_traits[GGML_TYPE_I8_S].gemm;
 
-            ggml_gemv_t const gemv = type_traits[GGML_TYPE_I8_S].gemv;
-            ggml_gemm_t const gemm = type_traits[GGML_TYPE_I8_S].gemm;
+            for (int64_t t0 = col0; t0 < col1; t0 += GGML_I8S_MAD_TILE) {
+                const int64_t n_cols = (t0 + GGML_I8S_MAD_TILE < col1
+                                        ? t0 + GGML_I8S_MAD_TILE : col1) - t0;
+                memset(acc_buf, 0, n_cols * ne01 * sizeof(int32_t));
 
-            if (n_cols == 1) {
-                ((void (*)(int, int32_t*, size_t, const void*, const void*, int, int))gemv)(
-                    (int)ne00, acc_buf, (size_t)ne01, vx, vy, (int)n_cols, (int)ne01);
-            } else {
-                ((void (*)(int, int32_t*, size_t, const void*, const void*, int, int))gemm)(
-                    (int)ne00, acc_buf, (size_t)ne01, vx, vy, (int)n_cols, (int)ne01);
-            }
+                const void * vx = (const void *)src0->data;
+                const void * vy = (const void *)((const char *)src1->data + t0 * nb11);
 
-            for (int64_t c = 0; c < n_cols; c++) {
-                int32_t * col_acc = acc_buf + c * ne01;
-                for (int64_t oc = 0; oc < ne01; oc++) {
-                    float val = (float)col_acc[oc] * combined_scale + bias_data[oc];
-                    float_buf[(col0 + c) * ne01 + oc] = val;
-                    float av = val < 0.0f ? -val : val;
-                    if (av > local_absmax) local_absmax = av;
+                if (n_cols == 1) {
+                    ((void (*)(int, int32_t*, size_t, const void*, const void*, int, int))gemv)(
+                        (int)ne00, acc_buf, (size_t)ne01, vx, vy, (int)n_cols, (int)ne01);
+                } else {
+                    ((void (*)(int, int32_t*, size_t, const void*, const void*, int, int))gemm)(
+                        (int)ne00, acc_buf, (size_t)ne01, vx, vy, (int)n_cols, (int)ne01);
+                }
+
+                for (int64_t c = 0; c < n_cols; c++) {
+                    int32_t * col_acc = acc_buf + c * ne01;
+                    for (int64_t oc = 0; oc < ne01; oc++) {
+                        float val = (float)col_acc[oc] * combined_scale + bias_data[oc];
+                        float_buf[(t0 + c) * ne01 + oc] = val;
+                        float av = val < 0.0f ? -val : val;
+                        if (av > local_absmax) local_absmax = av;
+                    }
                 }
             }
         }
@@ -21988,9 +22024,22 @@ struct ggml_cplan ggml_graph_plan(
             case GGML_OP_MUL_MAT_ADD:
             case GGML_OP_MUL_MAT_ADD_RELU:
                 {
-                    // Work buffer: float results [n_out] + per-thread absmax [n_tasks] + int32 acc [n_out]
+                    // Work buffer: float results [n_out] + per-thread absmax
+                    // [n_tasks] + a per-thread int32 accumulator TILE.
+                    //
+                    // The accumulator used to be [n_out], which made this scratch
+                    // 8 bytes per output element and the largest memory consumer in
+                    // a convolutional encoder — 703 MB for one [128 x 720000] node.
+                    // The kernels now consume each tile into the float buffer before
+                    // computing the next, so only n_tasks tiles are ever live.
+                    //
+                    // Both kernel branches are covered: the general path uses
+                    // TILE * ne01 int32 per thread, and the depthwise path
+                    // (ne01 == 1) uses TILE, which is the same expression.
                     const int64_t n_out = ggml_nelements(node);
-                    cur = (n_out + n_tasks) * sizeof(float) + n_out * sizeof(int32_t);
+                    const int64_t acc_per_thread = (int64_t)GGML_I8S_MAD_TILE * node->src[0]->ne[1];
+                    cur = (n_out + n_tasks) * sizeof(float)
+                        + n_tasks * acc_per_thread * sizeof(int32_t);
                 } break;
             case GGML_OP_ADD_SCALED:
             case GGML_OP_RMS_NORM_SCALED:
